@@ -202,13 +202,17 @@ public class PagosController : BaseApiController
                 // Para préstamos congelados, manejar lógica especial de sobrepago
                 if (prestamo.EsCongelado)
                 {
-                    // Calcular el interés que corresponde a esta cuota
-                    decimal interesCuota = cuota.MontoCuota; // En préstamos congelados, la cuota ES el interés
-                    
-                    if (dto.MontoPago > interesCuota)
+                    // En préstamos congelados la cuota ES el interés: primero se cubre lo que falte de ella
+                    decimal saldoCuota = Math.Max(0, cuota.MontoCuota - cuota.MontoPagado);
+                    decimal aplicadoCuota = Math.Min(dto.MontoPago, saldoCuota);
+                    decimal abonoCapital = dto.MontoPago - aplicadoCuota;
+
+                    if (abonoCapital > prestamo.MontoPrestado)
+                        return BadRequest(new { message = $"El pago ({dto.MontoPago:N0}) excede lo adeudado: interés pendiente {saldoCuota:N0} + capital {prestamo.MontoPrestado:N0}" });
+
+                    if (abonoCapital > 0)
                     {
-                        // Sobrepago: el exceso reduce el capital
-                        decimal abonoCapital = dto.MontoPago - interesCuota;
+                        // Sobrepago: el exceso sobre el interés pendiente reduce el capital
                         prestamo.MontoPrestado -= abonoCapital;
                         
                         if (prestamo.MontoPrestado <= 0)
@@ -245,16 +249,25 @@ public class PagosController : BaseApiController
                         }
                     }
                     
-                    // Marcar la cuota actual como pagada
-                    cuota.MontoPagado = cuota.MontoCuota;
-                    cuota.SaldoPendiente = 0;
-                    cuota.EstadoCuota = "Pagada";
+                    // Aplicar a la cuota solo lo que realmente se abonó a ella
+                    cuota.MontoPagado += aplicadoCuota;
+                    cuota.SaldoPendiente = cuota.MontoCuota - cuota.MontoPagado;
                     cuota.FechaPago = fechaPagoUtc;
 
-                    // IMPORTANTE: Generar la cuota del PRÓXIMO periodo automáticamente (también si estaba "Vencido")
-                    var nuevaCuotaCongelada = _prestamoService.GenerarCuotaCongeladaSiFalta(prestamo);
-                    if (nuevaCuotaCongelada != null)
-                        _context.CuotasPrestamo.Add(nuevaCuotaCongelada);
+                    if (cuota.SaldoPendiente <= 0 || prestamo.EstadoPrestamo == "Pagado")
+                    {
+                        cuota.SaldoPendiente = 0;
+                        cuota.EstadoCuota = "Pagada";
+
+                        // Generar la cuota del PRÓXIMO periodo solo cuando la actual quedó completa (también si estaba "Vencido")
+                        var nuevaCuotaCongelada = _prestamoService.GenerarCuotaCongeladaSiFalta(prestamo);
+                        if (nuevaCuotaCongelada != null)
+                            _context.CuotasPrestamo.Add(nuevaCuotaCongelada);
+                    }
+                    else
+                    {
+                        cuota.EstadoCuota = "Parcial";
+                    }
                 }
                 else
                 {
@@ -453,7 +466,12 @@ public class PagosController : BaseApiController
             .FirstOrDefaultAsync(p => p.Id == pago.PrestamoId);
 
         // Revertir el pago en la cuota si aplica
-        if (pago.CuotaId.HasValue && pago.Cuota != null)
+        if (pago.CuotaId.HasValue && pago.Cuota != null && prestamo != null && prestamo.EsCongelado
+            && (pago.TipoPago == TiposPago.Cuota || string.IsNullOrEmpty(pago.TipoPago)))
+        {
+            await RevertirPagoCuotaCongelada(pago, pago.Cuota, prestamo);
+        }
+        else if (pago.CuotaId.HasValue && pago.Cuota != null)
         {
             pago.Cuota.MontoPagado -= pago.MontoPago;
             pago.Cuota.SaldoPendiente = pago.Cuota.MontoCuota - pago.Cuota.MontoPagado;
@@ -531,6 +549,87 @@ public class PagosController : BaseApiController
         }
 
         return NoContent();
+    }
+
+    /// <summary>
+    /// Deshace un pago de cuota de un préstamo congelado dejando todo como estaba antes:
+    /// la cuota vuelve a lo que abonaron los demás pagos, el exceso que fue a capital se devuelve
+    /// y se quita la cuota del siguiente periodo que se generó al completarla (si nadie le ha pagado).
+    /// </summary>
+    private async Task RevertirPagoCuotaCongelada(Pago pago, CuotaPrestamo cuota, Prestamo prestamo)
+    {
+        // Lo que abonaron a esta cuota los demás pagos que siguen vigentes
+        var abonadoPorOtros = await _context.Pagos
+            .Where(p => p.CuotaId == cuota.Id && p.Id != pago.Id
+                && (p.TipoPago == TiposPago.Cuota || p.TipoPago == null || p.TipoPago == ""))
+            .SumAsync(p => (decimal?)p.MontoPago) ?? 0;
+
+        var montoPagadoAntes = cuota.MontoPagado;
+        var estabaPagada = cuota.EstadoCuota == "Pagada";
+
+        // Se recalcula desde los pagos: corrige también cuotas que un abono parcial dejó marcadas como completas
+        cuota.MontoPagado = Math.Min(cuota.MontoCuota, abonadoPorOtros);
+
+        // Lo que este pago aportó a la cuota; el resto había reducido el capital
+        var aplicadoCuota = Math.Clamp(montoPagadoAntes - cuota.MontoPagado, 0, pago.MontoPago);
+        var abonoCapital = pago.MontoPago - aplicadoCuota;
+
+        if (abonoCapital > 0)
+        {
+            prestamo.MontoPrestado += abonoCapital;
+            decimal factorFrecuencia = prestamo.FrecuenciaPago switch
+            {
+                "Diario" => 1m / 30m,
+                "Semanal" => 7m / 30m,
+                "Quincenal" => 15m / 30m,
+                "Mensual" => 1m,
+                _ => 1m
+            };
+            prestamo.MontoCuota = Math.Round(prestamo.MontoPrestado * (prestamo.TasaInteres / 100m) * factorFrecuencia, 0);
+        }
+
+        var hoy = DateTime.UtcNow.Date;
+        cuota.SaldoPendiente = cuota.MontoCuota - cuota.MontoPagado;
+        if (cuota.MontoPagado <= 0)
+        {
+            cuota.MontoPagado = 0;
+            cuota.SaldoPendiente = cuota.MontoCuota;
+            cuota.EstadoCuota = cuota.FechaCobro.Date < hoy ? "Vencida" : "Pendiente";
+            cuota.FechaPago = null;
+        }
+        else if (cuota.SaldoPendiente > 0)
+        {
+            cuota.EstadoCuota = "Parcial";
+            cuota.FechaPago = await _context.Pagos
+                .Where(p => p.CuotaId == cuota.Id && p.Id != pago.Id)
+                .MaxAsync(p => (DateTime?)p.FechaPago) ?? cuota.FechaPago;
+        }
+
+        if (estabaPagada && cuota.EstadoCuota != "Pagada")
+        {
+            // Quitar la(s) cuota(s) del siguiente periodo generadas al completar esta, si no tienen abonos
+            var posteriores = prestamo.Cuotas
+                .Where(c => c.Id != cuota.Id && c.FechaCobro > cuota.FechaCobro && c.MontoPagado <= 0)
+                .ToList();
+            var idsPosteriores = posteriores.Select(c => c.Id).ToList();
+            var conPagos = await _context.Pagos
+                .Where(p => p.CuotaId.HasValue && idsPosteriores.Contains(p.CuotaId.Value))
+                .Select(p => p.CuotaId!.Value)
+                .Distinct()
+                .ToListAsync();
+            foreach (var c in posteriores.Where(c => !conPagos.Contains(c.Id)))
+            {
+                prestamo.Cuotas.Remove(c);
+                _context.CuotasPrestamo.Remove(c);
+            }
+
+            if (!prestamo.Cuotas.Any(c => c.FechaCobro > cuota.FechaCobro))
+            {
+                prestamo.FechaVencimiento = cuota.FechaCobro;
+                if (prestamo.EstadoPrestamo is "Activo" or "Vencido" or "Pagado")
+                    prestamo.EstadoPrestamo = cuota.FechaCobro.Date < hoy ? "Vencido" : "Activo";
+            }
+        }
     }
 
     /// <summary>
