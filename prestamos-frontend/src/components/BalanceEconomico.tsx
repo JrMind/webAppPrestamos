@@ -72,7 +72,8 @@ const ESTADO: Record<BalanceCobrador['estado'], { texto: string; color: string }
   NoCubreCostos: { texto: '❌ No cubre costos', color: 'rgba(239,68,68,0.4)' },
 };
 
-export const BalanceEconomico = () => {
+/** recargarCon: cambia cuando se editan costos o aportadores fuera del componente, para volver a pedir el balance. */
+export const BalanceEconomico = ({ recargarCon }: { recargarCon?: string } = {}) => {
   const hoy = new Date();
   const [periodo, setPeriodo] = useState({ anio: hoy.getFullYear(), mes: hoy.getMonth() + 1 });
   const [data, setData] = useState<BalanceEconomicoData | null>(null);
@@ -85,7 +86,7 @@ export const BalanceEconomico = () => {
       .catch(e => setError(e instanceof Error ? e.message : 'Error al cargar el balance'));
   }, [periodo]);
 
-  useEffect(() => { cargar(); }, [cargar]);
+  useEffect(() => { cargar(); }, [cargar, recargarCon]);
 
   const guardar = async (accion: () => Promise<void>) => {
     try { await accion(); setEditando(null); cargar(); }
@@ -130,7 +131,6 @@ export const BalanceEconomico = () => {
   if (!data) return <div style={card}>Cargando balance económico...</div>;
 
   const n = data.negocio;
-  const mitadCostos = n.ingresos - n.totalCostos;
 
   return (
     <div style={{ marginBottom: '1.5rem' }}>
@@ -140,7 +140,7 @@ export const BalanceEconomico = () => {
           <button className="btn btn-secondary btn-sm" onClick={() => moverMes(-1)}>◀</button>
           <button className="btn btn-secondary btn-sm" onClick={() => setPeriodo({ anio: hoy.getFullYear(), mes: hoy.getMonth() + 1 })}>Mes actual</button>
           <button className="btn btn-secondary btn-sm" onClick={() => moverMes(1)}>▶</button>
-          <span style={{ ...muted, marginLeft: '0.75rem' }}>Costo de ruta:</span>
+          <span style={{ ...muted, marginLeft: '0.75rem' }} title="Valor total del mes; se reparte en partes iguales entre los cobradores visibles">Ruta total del mes:</span>
           {editable({ campo: 'ruta', valor: data.costoRuta, vacio: 'Definir',
             onGuardar: v => balanceEconomicoApi.actualizarCostoRuta(v) })}
           <span style={muted}>· Costo del capital: {data.tasaCostoCapital}% (promedio de aportadores)</span>
@@ -252,7 +252,7 @@ export const BalanceEconomico = () => {
       {data.cobradores.length === 0 && <div style={card}>No hay cobradores activos.</div>}
       {data.cobradoresOcultos.length > 0 && (
         <div style={{ ...muted, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', margin: '-0.25rem 0 1rem' }}>
-          Ocultos (no pagan ruta ni cuentan en costos):
+          Ocultos (no se les reparte la ruta ni cuentan en costos):
           {data.cobradoresOcultos.map(o => (
             <button key={o.cobradorId} className="btn btn-secondary btn-sm"
               onClick={() => guardar(() => balanceEconomicoApi.cambiarVisible(o.cobradorId, true))}>
@@ -283,14 +283,12 @@ export const BalanceEconomico = () => {
         </div>
         <LeyendaCostos costos={n.costos} />
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.75rem', marginTop: '1rem', fontSize: '0.875rem' }}>
-          <div>Ingresos − costos: <strong style={{ color: mitadCostos >= 0 ? '#10b981' : '#ef4444' }}>{formatMoney(mitadCostos)}</strong></div>
-          <div>Salarios de cobradores: <strong>{formatMoney(n.salariosCobradores)}</strong></div>
-          <div>Resultado del mes: <strong style={{ color: n.resultado >= 0 ? '#10b981' : '#ef4444' }}>{formatMoney(n.resultado)}</strong></div>
+          <div>Resultado del mes (ingresos − costos): <strong style={{ color: n.resultado >= 0 ? '#10b981' : '#ef4444' }}>{formatMoney(n.resultado)}</strong></div>
         </div>
         <p style={{ ...muted, marginTop: '0.75rem', marginBottom: 0 }}>
           Los costos del negocio usan el interés real de los aportadores externos (dentro de costos operativos), no el % del capital a cargo de cada cobrador.
           Las cuotas de los préstamos de cobradores no son costo del negocio: solo cuentan en la barra de cada cobrador.
-          Si un salario de cobrador está en Costos operativos y además en su tarjeta, se cuenta dos veces.
+          Los salarios que paga el negocio se cuentan solo si están en Costos operativos; el salario de la tarjeta de cada cobrador es informativo y no se resta aquí.
         </p>
       </div>
     </div>

@@ -2229,7 +2229,10 @@ function App() {
           {/* Balance económico (antes Ganancias) */}
           {activeTab === 'ganancias' && resumenParticipacion && (
             <div>
-              <BalanceEconomico />
+              <BalanceEconomico recargarCon={JSON.stringify([
+                costos.map(c => [c.id, c.monto, c.frecuencia, c.activo]),
+                resumenParticipacion.aportadores.map(a => [a.id, a.capitalAportado, a.tasaInteres])
+              ])} />
 
               {/* Aportadores Externos */}
               <h4 style={{ margin: '1.5rem 0 0.5rem' }}>💵 Aportadores Externos ({resumenParticipacion.aportadores.length})</h4>

@@ -13,7 +13,7 @@ namespace PrestamosApi.Controllers;
 ///
 /// Orden de prioridad de los costos de cada cobrador:
 ///   1. Costo del capital a cargo (tasa promedio ponderada de los aportadores externos)
-///   2. Costo de ruta (valor único editable, uno por cobrador)
+///   2. Costo de ruta (un solo valor mensual para todo el negocio, repartido en partes iguales entre los cobradores visibles)
 ///   3. Moto (valor mensual por cobrador, editable y borrable)
 ///   4. Cuota mensual del préstamo asociado al cobrador (préstamo del sistema)
 /// Solo cuando esos costos están cubiertos se va llenando el salario, con tope en su salario mensual.
@@ -60,6 +60,7 @@ public class BalanceEconomicoController : BaseApiController
         int? LeerEntero(string clave) =>
             config.TryGetValue(clave, out var v) && int.TryParse(v, out var i) ? i : null;
 
+        // Costo de ruta: valor total del mes para todo el negocio (no por cobrador)
         var costoRuta = LeerDecimal(ClaveCostoRuta, CostoRutaPorDefecto);
 
         // ── Costo del capital: tasa promedio ponderada de los aportadores externos ──
@@ -142,6 +143,8 @@ public class BalanceEconomicoController : BaseApiController
             .Select(c => (Costo: c, Mensual: Mensual(c), Cobradores: CobradoresDeCosto(c.Id)))
             .ToList();
 
+        var rutaPorCobrador = cobradores.Count > 0 ? Math.Round(costoRuta / cobradores.Count, 0) : 0m;
+
         var filas = new List<BalanceCobradorDto>();
         foreach (var cob in cobradores)
         {
@@ -160,7 +163,7 @@ public class BalanceEconomicoController : BaseApiController
             var costos = new List<CostoCobradorDto>
             {
                 new() { Clave = "capital", Nombre = $"Costo del capital a cargo ({tasaCapital:0.##}%)", Monto = Math.Round(capitalACargo * tasaCapital / 100m, 0) },
-                new() { Clave = "ruta", Nombre = "Costo de ruta", Monto = costoRuta },
+                new() { Clave = "ruta", Nombre = cobradores.Count > 1 ? $"Costo de ruta (1/{cobradores.Count})" : "Costo de ruta", Monto = rutaPorCobrador },
             };
             if (moto > 0) costos.Add(new() { Clave = "moto", Nombre = "Moto", Monto = moto });
             if (prestamoId.HasValue)
@@ -236,7 +239,7 @@ public class BalanceEconomicoController : BaseApiController
                 Nombre = $"Costos operativos (incluye {costoAportadoresMes:N0} de aportadores externos)",
                 Monto = Math.Round(costosOperativosMes + costoAportadoresMes, 0)
             },
-            new() { Clave = "ruta", Nombre = $"Rutas ({cobradores.Count} × {costoRuta:N0})", Monto = costoRuta * cobradores.Count },
+            new() { Clave = "ruta", Nombre = "Ruta", Monto = cobradores.Count > 0 ? costoRuta : 0m },
         };
         var motos = filas.Sum(f => f.Moto);
         if (motos > 0) costosNegocio.Add(new() { Clave = "motos", Nombre = "Motos", Monto = motos });
@@ -247,8 +250,10 @@ public class BalanceEconomicoController : BaseApiController
             disponibleNegocio -= c.Monto;
         }
         var totalCostosNegocio = costosNegocio.Sum(c => c.Monto);
+        // Informativo: lo que según su tarjeta le correspondería a cada cobrador. No se resta del resultado:
+        // los salarios que el negocio paga de verdad se registran como costos operativos (ya están en totalCostosNegocio).
         var salariosPagables = filas.Sum(f => f.SalarioCorresponde);
-        var resultado = ingresos - totalCostosNegocio - salariosPagables;
+        var resultado = ingresos - totalCostosNegocio;
 
         return Ok(new BalanceEconomicoDto
         {
@@ -282,7 +287,7 @@ public class BalanceEconomicoController : BaseApiController
     public async Task<IActionResult> ActualizarCostoRuta([FromBody] ValorDto dto)
     {
         if (dto.Valor < 0) return BadRequest(new { message = "El costo de ruta no puede ser negativo" });
-        await GuardarAsync(ClaveCostoRuta, dto.Valor.ToString(System.Globalization.CultureInfo.InvariantCulture), "Costo de ruta mensual por cobrador");
+        await GuardarAsync(ClaveCostoRuta, dto.Valor.ToString(System.Globalization.CultureInfo.InvariantCulture), "Costo de ruta mensual total del negocio (se reparte entre los cobradores)");
         return Ok(new { costoRuta = dto.Valor });
     }
 
