@@ -97,25 +97,45 @@ public class BalanceEconomicoController : BaseApiController
         var cobradoresOcultos = todosCobradores.Where(c => config.ContainsKey(PrefijoOculto + c.Id))
             .Select(c => new CobradorOcultoDto { CobradorId = c.Id, CobradorNombre = c.Nombre }).ToList();
 
-        // Capital a cargo: solo el capital que falta por cobrar de sus préstamos activos y vencidos.
+        // Capital a cargo: el capital que estaba en la calle al inicio del mes consultado. Lo que el cliente
+        // devuelva durante el mes no lo baja: ese dinero igual nos costó el % todo el mes.
+        //   capital al inicio del mes = capital que falta hoy (préstamos activos y vencidos)
+        //                             + capital cobrado desde el día 1 del mes (de cualquier préstamo, también ya pagados)
         // Normales: la parte de capital de lo que falta de cada cuota. Congelados: el capital que deben.
-        // No le cuentan en el costo del capital del mes (se muestran aparte como capital nuevo):
-        //   - los préstamos hechos desde el inicio del mes consultado, y
-        //   - los que todavía no tienen ninguna cuota que cobrar hasta el fin del mes (la primera cuota cae después).
-        // Empiezan a contar el mes en que ya le toca cobrarles. Los congelados siempre cuentan.
-        var prestamosActivos = await _context.Prestamos
+        // Solo los préstamos hechos desde el inicio del mes consultado no le cuentan en el costo del capital
+        // (se muestran aparte como capital nuevo). El capital de préstamos de meses anteriores siempre cuenta,
+        // aunque su próxima cuota caiga después de este mes.
+        var capitalPendienteHoy = (await _context.Prestamos
             .Where(p => p.EstadoPrestamo == "Activo" || p.EstadoPrestamo == "Vencido")
             .Select(p => new
             {
                 p.CobradorId,
-                EsNuevo = p.FechaPrestamo >= inicio
-                    || (!p.EsCongelado && !p.Cuotas.Any(c => c.FechaCobro < fin)),
-                CapitalPendiente = p.EsCongelado
+                EsNuevo = p.FechaPrestamo >= inicio,
+                Capital = p.EsCongelado
                     ? p.MontoPrestado
                     : p.Cuotas.Where(c => c.EstadoCuota != "Pagada")
                         .Sum(c => c.MontoCuota > 0 ? c.MontoCapital * c.SaldoPendiente / c.MontoCuota : c.MontoCapital)
             })
+            .ToListAsync())
+            .Select(p => (p.CobradorId, p.EsNuevo, p.Capital, Recuperado: 0m));
+
+        // Capital cobrado desde el inicio del mes hasta hoy: parte de capital de los pagos de cuotas
+        // (monto - interés, misma regla que el recaudo) y los abonos a capital de los congelados.
+        var hastaHoy = hoy.AddYears(10);
+        var cobrosDesdeInicio = await RecaudoHelper.CargarAsync(
+            _context.Pagos, _context.CuotasPrestamo, _context.Pagos, inicio, hastaHoy);
+        var abonosCapitalDesdeInicio = await _context.Pagos
+            .Include(p => p.Prestamo)
+            .Where(p => p.TipoPago == TiposPago.AbonoCapital && p.FechaPago >= inicio)
             .ToListAsync();
+        var capitalRecuperado = cobrosDesdeInicio
+            .Where(m => m.Prestamo != null)
+            .Select(m => (Prestamo: m.Prestamo!, Capital: m.Monto - m.Interes))
+            .Concat(abonosCapitalDesdeInicio.Where(p => p.Prestamo != null).Select(p => (Prestamo: p.Prestamo!, Capital: p.MontoPago)))
+            .Where(x => x.Capital > 0)
+            .Select(x => (x.Prestamo.CobradorId, EsNuevo: x.Prestamo.FechaPrestamo >= inicio, x.Capital, Recuperado: x.Capital));
+
+        var prestamosActivos = capitalPendienteHoy.Concat(capitalRecuperado).ToList();
 
         // Préstamos asociados a cobradores: cuotas que vencen en el mes
         var idsPrestamosAsociados = cobradores
@@ -148,8 +168,9 @@ public class BalanceEconomicoController : BaseApiController
         var filas = new List<BalanceCobradorDto>();
         foreach (var cob in cobradores)
         {
-            var capitalACargo = prestamosActivos.Where(p => p.CobradorId == cob.Id && !p.EsNuevo).Sum(p => p.CapitalPendiente);
-            var capitalNuevo = prestamosActivos.Where(p => p.CobradorId == cob.Id && p.EsNuevo).Sum(p => p.CapitalPendiente);
+            var capitalACargo = prestamosActivos.Where(p => p.CobradorId == cob.Id && !p.EsNuevo).Sum(p => p.Capital);
+            var capitalCobradoMes = prestamosActivos.Where(p => p.CobradorId == cob.Id && !p.EsNuevo).Sum(p => p.Recuperado);
+            var capitalNuevo = prestamosActivos.Where(p => p.CobradorId == cob.Id && p.EsNuevo).Sum(p => p.Capital);
             var interesCobrado = cobrosMes.Where(m => m.Prestamo?.CobradorId == cob.Id).Sum(m => m.Interes)
                                + pagosSinCuotaMes.Where(p => p.TipoPago == TiposPago.SoloInteres && p.Prestamo?.CobradorId == cob.Id).Sum(p => p.MontoPago);
             var moraCobrada = pagosSinCuotaMes.Where(p => p.TipoPago == TiposPago.Mora && p.Prestamo?.CobradorId == cob.Id).Sum(p => p.MontoPago);
@@ -202,6 +223,7 @@ public class BalanceEconomicoController : BaseApiController
                 CobradorId = cob.Id,
                 CobradorNombre = cob.Nombre,
                 CapitalACargo = Math.Round(capitalACargo, 0),
+                CapitalCobradoMes = Math.Round(capitalCobradoMes, 0),
                 CapitalNuevo = Math.Round(capitalNuevo, 0),
                 InteresProgramado = Math.Round(interesProgramado.FirstOrDefault(i => i.CobradorId == cob.Id)?.Interes ?? 0, 0),
                 InteresCobrado = Math.Round(interesCobrado, 0),
@@ -411,7 +433,8 @@ public class BalanceCobradorDto
 {
     public int CobradorId { get; set; }
     public string CobradorNombre { get; set; } = string.Empty;
-    public decimal CapitalACargo { get; set; }
+    public decimal CapitalACargo { get; set; }       // Capital en la calle al inicio del mes (no incluye lo prestado en el mes)
+    public decimal CapitalCobradoMes { get; set; }   // Parte de CapitalACargo que ya se cobró desde el inicio del mes
     public decimal CapitalNuevo { get; set; }
     public decimal InteresProgramado { get; set; }   // Meta: interés de las cuotas del mes
     public decimal InteresCobrado { get; set; }

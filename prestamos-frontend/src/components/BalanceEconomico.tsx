@@ -156,9 +156,9 @@ export const BalanceEconomico = ({ recargarCon }: { recargarCon?: string } = {})
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div>
                 <strong style={{ fontSize: '1.05rem' }}>{c.cobradorNombre}</strong>
-                <span style={{ ...muted, marginLeft: '0.75rem' }} title="Capital que falta por cobrar de sus préstamos activos y vencidos (sin intereses). No incluye préstamos hechos este mes ni los que aún no tienen cuota en el mes.">Capital por cobrar a cargo: <strong style={{ color: 'inherit' }}>{formatMoney(c.capitalACargo)}</strong></span>
+                <span style={{ ...muted, marginLeft: '0.75rem' }} title="Capital que estaba en la calle al inicio del mes (sin intereses). Lo que los clientes devuelven durante el mes no lo baja: ese dinero igual costó el % todo el mes. Incluye préstamos de meses anteriores aunque su cuota caiga después; no incluye préstamos hechos este mes.">Capital a cargo al inicio del mes: <strong style={{ color: 'inherit' }}>{formatMoney(c.capitalACargo)}</strong>{c.capitalCobradoMes > 0 && <> (ya cobrado este mes: {formatMoney(c.capitalCobradoMes)})</>}</span>
                 {c.capitalNuevo > 0 && (
-                  <span style={{ ...muted, marginLeft: '0.75rem' }} title="Préstamos hechos en este mes o cuya primera cuota cae después de este mes: no se le cobra el % todavía, empiezan a contar el mes en que les toca cuota">+ Capital nuevo / sin cuota este mes (no cuenta): <strong style={{ color: 'inherit' }}>{formatMoney(c.capitalNuevo)}</strong></span>
+                  <span style={{ ...muted, marginLeft: '0.75rem' }} title="Préstamos hechos en este mes: no se le cobra el % todavía, empiezan a contar desde el mes siguiente">+ Capital prestado este mes (no cuenta): <strong style={{ color: 'inherit' }}>{formatMoney(c.capitalNuevo)}</strong></span>
                 )}
               </div>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
